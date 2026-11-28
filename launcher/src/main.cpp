@@ -306,9 +306,30 @@ struct Launch {
 
 // The game's PlayerPrefs (an Android shared_prefs XML in the runtime data):
 // <string name="NAME">VALUE</string> set, replaced, or removed when VALUE is
-// empty. The values come from the page already in the game's form (its DES
-// encryption, then base64 and URL encoding: app.js).
-void set_game_prefs(const std::wstring& runtime_data, const std::vector<std::pair<std::string, std::string>>& prefs) {
+// empty. The game encrypts each value with a key of its own install, so the
+// page sends "code:N" (the plain number) and the code comes from
+// runtime-data\pref-codes.json, which the runtime writes from the game's own
+// encryption once the title is up (game_effects.cpp). Until it exists (the
+// first start of an install) nothing is written: a code from another install
+// is one the game cannot read, and it set its defaults again over it.
+std::string pref_code(const std::string& codes, const std::string& plain) {
+    const std::string key = "\"" + plain + "\": \"";
+    const size_t at = codes.find(key);
+    if (at == std::string::npos) return "";
+    const size_t start = at + key.size(), end = codes.find('"', start);
+    return end == std::string::npos ? "" : codes.substr(start, end - start);
+}
+void set_game_prefs(const std::wstring& runtime_data, std::vector<std::pair<std::string, std::string>> prefs) {
+    const std::string codes = read_file(runtime_data + L"\\pref-codes.json");
+    std::vector<std::pair<std::string, std::string>> known;
+    for (auto& kv : prefs) {
+        if (kv.second.rfind("code:", 0) == 0) {
+            kv.second = pref_code(codes, kv.second.substr(5));
+            if (kv.second.empty()) continue;  // not known for this install yet: the game's own value stays
+        }
+        known.push_back(kv);
+    }
+    prefs.swap(known);
     if (prefs.empty()) return;
     const std::wstring file = runtime_data +
         L"\\android\\data\\data\\NieR-loopback\\shared_prefs\\com.square_enix.android_googleplay.nierspww.v2.playerprefs.xml";
@@ -441,6 +462,8 @@ void run_game(Launch l) {
         if (v.first == L"NIER_RUNTIME_DATA") runtime_data = v.second;
     }
     set_game_prefs(runtime_data, l.prefs);
+    // The runtime writes this install's preference codes there (set_game_prefs).
+    l.env.emplace_back(L"WINAPK_PREF_CODES", runtime_data + L"\\pref-codes.json");
     const std::wstring env = environment_with(l.env);
     status("Starting the game...");
     HANDLE game = spawn(runtime,

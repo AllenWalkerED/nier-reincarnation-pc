@@ -359,9 +359,10 @@ playButton.addEventListener("click", () => {
   if (settings.controls.enabled) lines.push("input:" + JSON.stringify(settings.controls));
   lines.push("mods:" + JSON.stringify(modsFile()));
   const q = QUALITY[settings.graphics.quality];
-  if (q) lines.push("pref:PerformanceLevel=" + q.pref);
-  if (["10", "23"].includes(settings.language.text)) lines.push("pref:CurrentSystemLanguage=" + LANGUAGE[settings.language.text]);
-  if (LANGUAGE[settings.language.voice]) lines.push("pref:CurrentVoiceLanguage=" + LANGUAGE[settings.language.voice]);
+  // "code:N": the launcher turns N into this install's code (the game's key is per install).
+  if (q) lines.push("pref:PerformanceLevel=code:" + settings.graphics.quality);
+  if (["10", "23"].includes(settings.language.text)) lines.push("pref:CurrentSystemLanguage=code:" + settings.language.text);
+  if (LANGUAGE[settings.language.voice]) lines.push("pref:CurrentVoiceLanguage=code:" + settings.language.voice);
   for (const [k, v] of Object.entries(launchEnv())) lines.push(`env:${k}=${v}`);
   send(lines.join("\n"));
 });
@@ -412,7 +413,7 @@ function autoForGpu(info) {
 }
 
 // ---- updates: the newest release on GitHub --------------------------------------------
-const VERSION = "1.3.1";
+const VERSION = "1.4";
 const LATEST = "https://api.github.com/repos/AllenWalkerED/nier-reincarnation-pc/releases/latest";
 const newer = (a, b) => {  // is version a newer than b ("1.10" > "1.9")
   const x = a.split(".").map(Number), y = b.split(".").map(Number);
@@ -1126,12 +1127,15 @@ async function wantPics(keys, then) {
 
 // ---- Settings › Events --------------------------------------------------------------
 // Which summons and events are open: save\active-content.json, written by the
-// server ("content-set"); everything is closed until the player opens it. The
-// server lists the choices with their names and pictures ("content-list").
+// server ("content-set"). Every summon and event can be closed, but one summon
+// at least stays open; by default only the first chapter summons is (DEFAULT_BANNER,
+// the game's basic permanent summons), and no event. The server lists the
+// choices with their names and pictures ("content-list").
+const DEFAULT_BANNER = "chapter_1";
 const ct = { loaded: false, banners: [], events: [], saveTimer: 0 };
 const CT = {
   banners: { box: document.getElementById("ct-banners"), id: (x) => x.key, group: (x) => x.kind,
-    sub: (x) => [x.kind, x.featured && x.featured.length ? "Featured: " + x.featured.join(", ") : "", x.note || ""].filter(Boolean).join(" · "),
+    sub: (x) => [x.kind, x.permanent ? "Permanent" : "", x.featured && x.featured.length ? "Featured: " + x.featured.join(", ") : "", x.note || ""].filter(Boolean).join(" · "),
     name: (x) => x.name || (x.featured && x.featured.length ? x.featured.join(", ") : `Summon ${x.id}`) },
   events: { box: document.getElementById("ct-events"), id: (x) => String(x.id), group: (x) => x.group,
     sub: (x) => x.group, name: (x) => x.name || `Event ${x.id}` },
@@ -1183,16 +1187,29 @@ function ctRender() {
     const shown = ctShown(kind);
     c.box.querySelector("[data-list]").innerHTML = shown.map((x) => {
       const name = c.name(x);
-      // A permanent summon (x.always): open whatever the choice, the toggle disabled.
-      const always = x.always ? " (always on: one of the game's permanent summons)" : "";
-      return `<button class="pic${x.on ? " on" : ""}${x.always ? " always" : ""}${x.name ? "" : " unnamed"}" data-id="${escapeHtml(c.id(x))}"${x.always ? " disabled" : ""} title="${escapeHtml(name + always + "\n" + c.sub(x))}">
-        <span class="frame">${picImg(x.img, name)}<i class="state">${x.always ? "Always on" : x.on ? "Open" : "Closed"}</i></span>
+      return `<button class="pic${x.on ? " on" : ""}${x.name ? "" : " unnamed"}" data-id="${escapeHtml(c.id(x))}" title="${escapeHtml(name + "\n" + c.sub(x))}">
+        <span class="frame">${picImg(x.img, name)}<i class="state">${x.on ? "Open" : "Closed"}</i></span>
         <span class="t-name">${escapeHtml(name)}</span><span class="t-sub">${escapeHtml(c.sub(x))}</span></button>`;
     }).join("") || '<p class="more">Nothing matches.</p>';
     c.box.querySelector(".ct-count").textContent =
       `${shown.length} shown · ${ct[kind].filter((x) => x.on).length} of ${ct[kind].length} open`;
   }
 }
+// One summon at least stays open: the first chapter summons when every one was
+// closed (or the first summon listed, without it).
+function ctKeepOneBanner() {
+  if (ct.banners.some((x) => x.on) || !ct.banners.length) return;
+  (ct.banners.find((x) => x.key === DEFAULT_BANNER) || ct.banners[0]).on = true;
+}
+// Back to the default: the first chapter summons alone, no event.
+function ctDefaults() {
+  for (const x of ct.banners) x.on = false;
+  for (const x of ct.events) x.on = false;
+  ctKeepOneBanner();
+  ctRender();
+  ctSave();
+}
+document.getElementById("ct-defaults")?.addEventListener("click", ctDefaults);
 // Each change is kept at once (a moment after the last click).
 function ctSave() {
   clearTimeout(ct.saveTimer);
@@ -1200,7 +1217,7 @@ function ctSave() {
   ct.saveTimer = setTimeout(async () => {
     const r = await savesCall({
       op: "content-set",
-      banners: ct.banners.filter((x) => x.on && !x.always).map((x) => x.key),
+      banners: ct.banners.filter((x) => x.on).map((x) => x.key),
       events: ct.events.filter((x) => x.on).map((x) => x.id),
     });
     if (!r.ok) ctMsg(r.error || "The choice could not be saved.", true);
@@ -1213,7 +1230,10 @@ for (const kind of ["banners", "events"]) {
     const b = e.target.closest(".pic[data-id]");
     if (!b) return;
     const x = ct[kind].find((y) => CT[kind].id(y) === b.dataset.id);
-    if (!x || x.always) return;  // a permanent summon: the server keeps it open
+    if (!x) return;
+    if (kind === "banners" && x.on && ct.banners.filter((y) => y.on).length === 1) {
+      return ctMsg("One summon at least stays open: open another one first.", true);
+    }
     x.on = !x.on;
     ctRender();
     ctSave();
@@ -1221,7 +1241,8 @@ for (const kind of ["banners", "events"]) {
   box.querySelectorAll("[data-ct]").forEach((b) => b.addEventListener("click", () => {
     const shown = ctShown(kind);
     if (!shown.length) return;
-    for (const x of shown) if (!x.always) x.on = b.dataset.ct === "on";
+    for (const x of shown) x.on = b.dataset.ct === "on";
+    if (kind === "banners") ctKeepOneBanner();
     ctRender();
     ctSave();
   }));
