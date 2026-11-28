@@ -2411,10 +2411,10 @@ index 846e775..4f6cae4 100644
  }  // namespace winapk::host
 diff --git a/windows/host/game_effects.cpp b/windows/host/game_effects.cpp
 new file mode 100644
-index 0000000..a01b15b
+index 0000000..6b4942a
 --- /dev/null
 +++ b/windows/host/game_effects.cpp
-@@ -0,0 +1,518 @@
+@@ -0,0 +1,717 @@
 +// game_effects.cpp -- WINAPK_GAME_EFFECTS_OFF: the game's own graphics effects
 +// turned off one by one (NieR Re[in]carnation 3.7.1; Bunker's render_effects.c
 +// for Android, run here from the host).
@@ -2524,7 +2524,7 @@ index 0000000..a01b15b
 +    void *domain_get, *domain_get_assemblies, *assembly_get_image, *class_from_name, *class_get_method_from_name,
 +        *class_get_methods, *method_get_name, *method_get_param_count, *method_get_param, *type_get_name,
 +        *class_get_field_from_name, *field_get_offset, *field_static_get_value, *field_static_set_value,
-+        *runtime_class_init, *runtime_invoke;
++        *runtime_class_init, *runtime_invoke, *class_get_parent, *object_new, *string_new;
 +} il;
 +
 +bool resolve() {
@@ -2543,6 +2543,7 @@ index 0000000..a01b15b
 +    LOAD(class_get_method_from_name) LOAD(class_get_methods) LOAD(method_get_name) LOAD(method_get_param_count)
 +    LOAD(method_get_param) LOAD(type_get_name) LOAD(class_get_field_from_name) LOAD(field_get_offset)
 +    LOAD(field_static_get_value) LOAD(field_static_set_value) LOAD(runtime_class_init) LOAD(runtime_invoke)
++    LOAD(class_get_parent) LOAD(object_new) LOAD(string_new)
 +#undef LOAD
 +    return true;
 +}
@@ -2725,6 +2726,202 @@ index 0000000..a01b15b
 +    }
 +}
 +
++// ---- the game's preference codes (WINAPK_PREF_CODES) ----
++// The game keeps its PlayerPrefs strings DES-encrypted with a key of its own
++// install (Adam.Framework.Core.PreferenceKeyStoreValue: a fixed prefix and
++// suffix around a random part it keeps in the prefs), so one install's codes
++// mean nothing to another: the launcher's fixed codes were one PC's, and on
++// every other install the game could not read them and set its defaults again
++// (issue #7: the voice language back to English at each start). Once its
++// title is up, the game's own class encrypts "0" to "40" with this install's
++// key, and the table goes to WINAPK_PREF_CODES as JSON ({"4": "EwkARg3Xkuw%3D",
++// ...}, URL-encoded as the prefs file keeps them), for the launcher's next start.
++int g_codes_state = 0;  // 0 trying, 1 done, -1 gave up
++int g_codes_tries = 0;
++
++std::string from_il2cpp_string(uint8_t* str) {
++    std::string out;
++    if (!str) return out;
++    const int32_t n = *reinterpret_cast<int32_t*>(str + 0x10);
++    const char16_t* c = reinterpret_cast<const char16_t*>(str + 0x14);
++    for (int32_t i = 0; i < n && i < 4096; ++i) out.push_back(c[i] < 0x80 ? static_cast<char>(c[i]) : '?');
++    return out;
++}
++
++std::string url_encoded(const std::string& b64) {
++    std::string out;
++    for (char ch : b64) {
++        if (ch == '+') out += "%2B";
++        else if (ch == '/') out += "%2F";
++        else if (ch == '=') out += "%3D";
++        else out += ch;
++    }
++    return out;
++}
++
++void write_pref_codes() {
++    const char* target = std::getenv("WINAPK_PREF_CODES");
++    if (!target || !*target) {
++        g_codes_state = -1;
++        return;
++    }
++    void* store = find_class("Adam.Framework.Core", "PreferenceKeyStoreValue");
++    void* des_class = find_class("Adam.Framework.Core", "DES");
++    void* ctor = store ? ptr<void>(g(il.class_get_method_from_name, store, ".ctor", 0)) : nullptr;
++    void* init = store ? ptr<void>(g(il.class_get_method_from_name, store, "Initialize", 0)) : nullptr;
++    void* encrypt_info = des_class ? ptr<void>(g(il.class_get_method_from_name, des_class, "Encryption", 2)) : nullptr;
++    void* encrypt = encrypt_info ? *static_cast<void**>(encrypt_info) : nullptr;
++    size_t f_key = 0, f_des = 0;
++    if (!ctor || !init || !encrypt || !offset_of(store, "_privateKey", &f_key) || !offset_of(store, "_des", &f_des)) {
++        if (++g_codes_tries > 3600) {
++            g_codes_state = -1;
++            std::fprintf(stderr, "[win.apk] pref codes: the game's preference class was not found\n");
++        }
++        return;
++    }
++    g_codes_state = 1;
++    uint8_t* obj = ptr<uint8_t>(g(il.object_new, store));
++    if (!obj) return;
++    void* exception = nullptr;
++    g(il.runtime_invoke, ctor, obj, static_cast<void*>(nullptr), &exception);
++    if (!exception) g(il.runtime_invoke, init, obj, static_cast<void*>(nullptr), &exception);
++    uint8_t* key = *reinterpret_cast<uint8_t**>(obj + f_key);
++    uint8_t* des = *reinterpret_cast<uint8_t**>(obj + f_des);
++    if (exception || !key || !des) {
++        std::fprintf(stderr, "[win.apk] pref codes: the game's preferences did not start (%s)\n",
++                     exception ? "an exception" : "no key");
++        return;
++    }
++    std::string json = "{";
++    int made = 0;
++    for (int i = 0; i <= 40; ++i) {
++        const std::string plain = std::to_string(i);
++        void* str = ptr<void>(g(il.string_new, plain.c_str()));
++        uint8_t* result = ptr<uint8_t>(g(encrypt, des, str, key, static_cast<void*>(nullptr)));
++        const std::string code = url_encoded(from_il2cpp_string(result));
++        if (code.empty()) continue;
++        json += (made ? ",\n  \"" : "\n  \"") + plain + "\": \"" + code + "\"";
++        ++made;
++    }
++    json += "\n}\n";
++    const std::string tmp = std::string(target) + ".tmp";
++    FILE* f = std::fopen(tmp.c_str(), "wb");
++    if (!f) return;
++    std::fwrite(json.data(), 1, json.size(), f);
++    std::fclose(f);
++    MoveFileExA(tmp.c_str(), target, MOVEFILE_REPLACE_EXISTING);
++    std::fprintf(stderr, "[win.apk] pref codes: %d of this install's codes written for the launcher\n", made);
++}
++
++// ---- the full size kept (Render resolution on) ----
++// The presets alone are not enough: RenderManager's DelayStart coroutine sets
++// RenderTargetSize HD (1152x720) itself a moment after the title is up, and
++// the game then draws that in the corner again (issue #2: full screen for
++// about a second). Twice a second, while the Render resolution is on, the
++// game's own RenderManager.SetResolution(DeviceMax) is called again whenever
++// Unity's screen size is not the one that call gave last time (the game's
++// IsSetResolution(DeviceMax) still says yes at 1280x720 in a 1600x900 window).
++// WINAPK_KEEP_FULL_SIZE=0 turns it off.
++struct KeepSize {
++    int state = 0;  // 0 looking, 1 running, -1 gave up
++    int tries = 0;
++    void* instance_field = nullptr;  // MonoBehaviourSingleton<RenderManager>._instance
++    void* set = nullptr;             // RenderManager.SetResolution(RenderTargetSize)'s code
++    void* width = nullptr;           // Screen.get_width's code
++    void* height = nullptr;          // Screen.get_height's code
++    int full_w = 0, full_h = 0;      // Unity's screen right after our last SetResolution(DeviceMax)
++    int before_w = 0, before_h = 0;  // and right before it
++    int misses = 0;
++    bool instance_seen = false, pending = false;
++    unsigned frames = 0, applied = 0;
++} ks;
++
++bool keep_size_on() {
++    static const bool on = [] {
++        const char* e = std::getenv("WINAPK_KEEP_FULL_SIZE");
++        return !(e && std::strcmp(e, "0") == 0);
++    }();
++    return on && render_scale_percent() > 0;
++}
++
++// The one-argument overload whose parameter is a RenderTargetSize (SetResolution(int height) has one too).
++void* size_method(void* klass, const char* name) {
++    void* iter = nullptr;
++    while (void* method = ptr<void>(g(il.class_get_methods, klass, &iter))) {
++        const char* n = ptr<const char>(g(il.method_get_name, method));
++        if (!n || std::strcmp(n, name) != 0 || g(il.method_get_param_count, method) != 1) continue;
++        const char* type = ptr<const char>(g(il.type_get_name, ptr<void>(g(il.method_get_param, method, 0))));
++        if (type && std::strstr(type, "RenderTargetSize")) return *static_cast<void**>(method);
++    }
++    return nullptr;
++}
++
++void keep_full_size() {
++    if (ks.state == 0) {
++        void* manager = find_class("Dark.View.Render", "RenderManager");
++        void* singleton = manager ? ptr<void>(g(il.class_get_parent, manager)) : nullptr;
++        ks.instance_field = singleton ? ptr<void>(g(il.class_get_field_from_name, singleton, "_instance")) : nullptr;
++        ks.set = manager ? size_method(manager, "SetResolution") : nullptr;
++        void* screen = find_class("UnityEngine", "Screen");
++        void* w = screen ? ptr<void>(g(il.class_get_method_from_name, screen, "get_width", 0)) : nullptr;
++        void* h = screen ? ptr<void>(g(il.class_get_method_from_name, screen, "get_height", 0)) : nullptr;
++        ks.width = w ? *static_cast<void**>(w) : nullptr;
++        ks.height = h ? *static_cast<void**>(h) : nullptr;
++        if (ks.instance_field && ks.set && ks.width && ks.height) {
++            g(il.runtime_class_init, singleton);
++            ks.state = 1;
++            std::fprintf(stderr, "[win.apk] full size: watching RenderManager's size (render scale %d%%)\n",
++                         render_scale_percent());
++        } else if (++ks.tries > 3600) {
++            ks.state = -1;
++            std::fprintf(stderr, "[win.apk] full size: RenderManager not found; the game may go back to its preset size\n");
++        }
++        return;
++    }
++    if (ks.state != 1 || ++ks.frames % 30 != 0) return;
++    uint8_t* instance = nullptr;
++    g(il.field_static_get_value, ks.instance_field, &instance);
++    if (!instance) return;  // not made yet, or between scenes
++    if (!ks.instance_seen) {
++        ks.instance_seen = true;
++        std::fprintf(stderr, "[win.apk] full size: RenderManager is up\n");
++    }
++    const int w = static_cast<int>(g(ks.width, static_cast<void*>(nullptr)));
++    const int h = static_cast<int>(g(ks.height, static_cast<void*>(nullptr)));
++    static const bool trace = std::getenv("WINAPK_FULL_SIZE_LOG") != nullptr;
++    if (trace)
++        std::fprintf(stderr, "[win.apk] full size: screen %dx%d, kept %dx%d%s\n", w, h, ks.full_w, ks.full_h,
++                     ks.pending ? " (after our call)" : "");
++    // Unity takes a new size at the end of a frame: the size our call gave is
++    // read at the check after it.
++    constexpr uint64_t kDeviceMax = 8;
++    if (ks.pending) {
++        ks.pending = false;
++        // Smaller than before our call: the game set its own size in between
++        // (DelayStart right after it): once more. Three times smaller in a
++        // row: the window itself got smaller, and that is the size now.
++        if (static_cast<int64_t>(w) * h < static_cast<int64_t>(ks.before_w) * ks.before_h && ++ks.misses < 3) {
++            ks.before_w = w;
++            ks.before_h = h;
++            g(ks.set, instance, kDeviceMax, static_cast<void*>(nullptr));
++            ks.pending = true;
++            return;
++        }
++        ks.misses = 0;
++        ks.full_w = w;
++        ks.full_h = h;
++        return;
++    }
++    if (ks.full_w && w == ks.full_w && h == ks.full_h) return;
++    ks.before_w = w;
++    ks.before_h = h;
++    g(ks.set, instance, kDeviceMax, static_cast<void*>(nullptr));
++    ks.pending = true;
++    if (++ks.applied <= 5 || ks.applied % 100 == 0)
++        std::fprintf(stderr, "[win.apk] full size: the game was at %dx%d; the window's size set again (%u)\n", w, h,
++                     ks.applied);
++}
++
 +// ---- frame timing (see the top of the file) ----
 +
 +double seconds_now() {
@@ -2890,6 +3087,8 @@ index 0000000..a01b15b
 +uint64_t update_hook(uint64_t* /*x*/, void* /*ctx*/) {
 +    if (g_state == 0 && effects_off()) apply();
 +    if (g_fix_state == 0 && preset_fix_on()) fix_presets();
++    if (keep_size_on() && ks.state >= 0) keep_full_size();
++    if (g_codes_state == 0) write_pref_codes();
 +    if (frame_timing_on() && !(ft_parts() & 16)) frame_tick();  // 16: the hook alone, for testing
 +    return reinterpret_cast<uint64_t>(g_original_update);
 +}
@@ -2900,7 +3099,7 @@ index 0000000..a01b15b
 +void game_effects_poll() {
 +    static int stage = 0;  // 0 waiting, 1 installed, -1 not possible
 +    static unsigned frames = 0;
-+    if (stage != 0 || !(effects_off() || frame_timing_on() || preset_fix_on()) || ++frames % 30 != 0) return;
++    if (stage != 0 || !(effects_off() || frame_timing_on() || preset_fix_on() || keep_size_on() || std::getenv("WINAPK_PREF_CODES")) || ++frames % 30 != 0) return;
 +    if (!il.domain_get && !resolve()) {
 +        if (frames > 30 * 600) stage = -1;
 +        return;
@@ -17941,7 +18140,7 @@ index 0000000..482f56d
 +
 +}  // namespace winapk::host::perf
 diff --git a/windows/host/runtime_main.cpp b/windows/host/runtime_main.cpp
-index 93b72ed..fb02705 100644
+index 93b72ed..72bfec1 100644
 --- a/windows/host/runtime_main.cpp
 +++ b/windows/host/runtime_main.cpp
 @@ -120,12 +120,14 @@ bool google_services_setting() {
@@ -18116,8 +18315,17 @@ index 93b72ed..fb02705 100644
  // How many compilers may run at once, decided again each time one is about
  // to start (see the top of this section for the policy).
  class AotGovernor {
-@@ -925,9 +988,18 @@ public:
-                 why = "free memory";
+@@ -920,14 +983,25 @@ public:
+             const uint64_t room = ms.ullAvailPhys > reserve ? ms.ullAvailPhys - reserve : 0;
+             // Running compilers are already in ullAvailPhys: count them back.
+             const size_t fit = static_cast<size_t>(room / kAotJobBytes) + running;
++            // One compiler always, when none runs: with 0 a 16 GB PC with the game
++            // up waited forever and libil2cpp was never translated (issue #14).
+             if (fit < n) {
+-                n = fit;
+-                why = "free memory";
++                n = std::max<size_t>(fit, running == 0 ? 1 : 0);
++                why = n == 1 && fit == 0 ? "free memory: one at a time" : "free memory";
              }
          }
 +        const bool own = own_app_in_front();
@@ -18136,7 +18344,7 @@ index 93b72ed..fb02705 100644
              n = 1;
              why = "the user is active";
          }
-@@ -941,7 +1013,7 @@ public:
+@@ -941,7 +1015,7 @@ public:
              why = "battery saver is on";
          }
          QUERY_USER_NOTIFICATION_STATE state;
@@ -18145,7 +18353,7 @@ index 93b72ed..fb02705 100644
              (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)) {
              n = 0;
              why = "a full-screen program runs";
-@@ -1117,7 +1189,11 @@ void aot_translate_one(const fs::path& so, const fs::path& clang, const fs::path
+@@ -1117,7 +1191,11 @@ void aot_translate_one(const fs::path& so, const fs::path& clang, const fs::path
      const fs::path cached = cache.empty() ? fs::path() : cache / (key + ".aot.dll");
      const fs::path dll = work / (so.filename().wstring() + L".aot.dll");
      // aot_cache_take checks the entry whole and drops a broken one.
@@ -18158,7 +18366,7 @@ index 93b72ed..fb02705 100644
          write_aot_stamp(so, "full", profile_lines(so));
          fs::remove_all(work, ec);
          std::fprintf(stderr, "[win.apk] %s: translation taken from the shared cache\n", name.c_str());
-@@ -1146,7 +1222,8 @@ void aot_translate_one(const fs::path& so, const fs::path& clang, const fs::path
+@@ -1146,7 +1224,8 @@ void aot_translate_one(const fs::path& so, const fs::path& clang, const fs::path
      for (const auto& e : fs::directory_iterator(work, ec)) {  // what a stopped compile left
          if (e.path().extension() == L".tmp") fs::remove(e.path(), ec);
      }
@@ -18168,7 +18376,7 @@ index 93b72ed..fb02705 100644
      const fs::path c = work / (so.filename().wstring() + L".c");
      const int rc = run_process(quoted(exe_dir() / "winapk-aot.exe") + L" " + quoted(so) + L" " + quoted(c) +
                                 L" --part-insns " + std::to_wstring(kAotPartInsns) + L" --profile " + quoted(profile) +
-@@ -1235,7 +1312,8 @@ void aot_translate_one(const fs::path& so, const fs::path& clang, const fs::path
+@@ -1235,7 +1314,8 @@ void aot_translate_one(const fs::path& so, const fs::path& clang, const fs::path
          return;
      }
      fs::remove_all(work, ec);
@@ -18178,7 +18386,7 @@ index 93b72ed..fb02705 100644
      std::fprintf(stderr, "[win.apk] %s: translated%s in %.1f s\n", name.c_str(), rc == 4 ? " (what ran)" : "",
                   static_cast<double>(GetTickCount64() - t0) / 1000);
  }
-@@ -1305,7 +1383,7 @@ int aot_translate_main(const fs::path& libs, const fs::path& cache, DWORD delay_
+@@ -1305,7 +1385,7 @@ int aot_translate_main(const fs::path& libs, const fs::path& cache, DWORD delay_
      if (!cache.empty()) winapk::arm64::aot_cache_trim(cache, kAotCacheBytes, kAotCacheDays);
      winapk::arm64::aot_remove_stale_temps(libs);  // stamps a killed worker or app was writing
      std::error_code ec;
@@ -18187,7 +18395,7 @@ index 93b72ed..fb02705 100644
          if (!e.is_directory(ec)) fs::remove(e.path(), ec);  // from before passes had a folder each
      }
      for (int pass = 0; pass < 8; ++pass) {
-@@ -1350,7 +1428,7 @@ void start_aot_worker(const fs::path& libs, const fs::path& log, const fs::path&
+@@ -1350,7 +1430,7 @@ void start_aot_worker(const fs::path& libs, const fs::path& log, const fs::path&
          UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &out, sizeof out, nullptr, nullptr)) {
          si.lpAttributeList = list;
      }
@@ -22872,7 +23080,7 @@ index bf3a07d..c0d9b2a 100644
      // calls, interpreter fallbacks, SVCs and dynarmic's own halts), and the
      // instructions handed to the interpreter.
 diff --git a/windows/src/bionic/bionic_internal.h b/windows/src/bionic/bionic_internal.h
-index c9c7708..dee2448 100644
+index c9c7708..7f262d2 100644
 --- a/windows/src/bionic/bionic_internal.h
 +++ b/windows/src/bionic/bionic_internal.h
 @@ -85,6 +85,14 @@ int signal_send(uint32_t tid, int sig);
@@ -22890,6 +23098,15 @@ index c9c7708..dee2448 100644
  // pthread.cpp: the Windows thread id behind a guest pthread_t (0 if null).
  uint32_t thread_id_of(const void* pthread);
  
+@@ -95,6 +103,8 @@ const char* errno_text(int linux_errno);
+ // file descriptor (returns -1 and sets errno on failure), and the guest's
+ // stdout and stderr.
+ size_t file_write(void* guest_file, const char* data, size_t n);
++// The CRT FILE* behind a guest FILE* (nullptr for nullptr).
++void* host_stream(void* guest_file);
+ int64_t fd_write(int fd, const void* data, size_t n);
+ void* guest_stdout();
+ void* guest_stderr();
 diff --git a/windows/src/bionic/fd.cpp b/windows/src/bionic/fd.cpp
 index 76ac4ea..55e9b7c 100644
 --- a/windows/src/bionic/fd.cpp
@@ -22985,7 +23202,7 @@ index 76ac4ea..55e9b7c 100644
      WINAPK_SHIM("eventfd", g_eventfd),
      WINAPK_SHIM("eventfd_read", g_eventfd_read),
 diff --git a/windows/src/bionic/misc.cpp b/windows/src/bionic/misc.cpp
-index 37dbe61..8e19d56 100644
+index 37dbe61..d7f972c 100644
 --- a/windows/src/bionic/misc.cpp
 +++ b/windows/src/bionic/misc.cpp
 @@ -122,7 +122,7 @@ void sleep_ns(int64_t ns) {
@@ -23104,6 +23321,40 @@ index 37dbe61..8e19d56 100644
          return 0;  // the number woken is unknown; callers treat it as a hint
      }
      *guest_errno() = kENOSYS;
+@@ -842,6 +892,23 @@ WINAPK_GUEST_ABI int m_isnanf(float x) { return std::isnan(x); }
+ // span 1..99. ffmpeg and Hermes size thread priorities from these; the stub's
+ // 0 for both ends made the range empty.
+ WINAPK_GUEST_ABI int g_sched_getscheduler(int) { return 0; }
++// sched_getaffinity(pid, setsize, mask): every CPU, as sysconf counts them.
++// It returned 0 without touching the mask before: the caller counted
++// whatever its buffer held.
++WINAPK_GUEST_ABI int g_sched_getaffinity(int, size_t setsize, unsigned char* mask) {
++    if (!mask || setsize == 0) {
++        *guest_errno() = kEINVAL;
++        return -1;
++    }
++    std::memset(mask, 0, setsize);
++    const glong n = std::min<glong>(g_sysconf(0x61), static_cast<glong>(setsize * 8));
++    for (glong i = 0; i < n; ++i) mask[i / 8] |= static_cast<unsigned char>(1u << (i % 8));
++    return 0;
++}
++WINAPK_GUEST_ABI int g_sched_setaffinity(int, size_t, const unsigned char*) { return 0; }
++// difftime: it returned 0 in an integer register before, so the guest read
++// whatever its double register held.
++WINAPK_GUEST_ABI double g_difftime(glong end, glong start) { return static_cast<double>(end) - static_cast<double>(start); }
+ WINAPK_GUEST_ABI int g_sched_get_priority_min(int policy) { return policy == 1 || policy == 2 ? 1 : 0; }
+ WINAPK_GUEST_ABI int g_sched_get_priority_max(int policy) { return policy == 1 || policy == 2 ? 99 : 0; }
+ 
+@@ -988,6 +1055,9 @@ const ShimSymbol kSymbols[] = {
+     WINAPK_SHIM("twalk", g_twalk),
+     WINAPK_SHIM("tdestroy", g_tdestroy),
+     WINAPK_SHIM("sched_getscheduler", g_sched_getscheduler),
++    WINAPK_SHIM("sched_getaffinity", g_sched_getaffinity),
++    WINAPK_SHIM("sched_setaffinity", g_sched_setaffinity),
++    WINAPK_SHIM("difftime", g_difftime),
+     WINAPK_SHIM("sched_get_priority_min", g_sched_get_priority_min),
+     WINAPK_SHIM("sched_get_priority_max", g_sched_get_priority_max),
+     WINAPK_SHIM("getpwuid_r", g_getpwuid_r),
 diff --git a/windows/src/bionic/paths.cpp b/windows/src/bionic/paths.cpp
 index 63e3c53..d6d9776 100644
 --- a/windows/src/bionic/paths.cpp
@@ -23160,6 +23411,51 @@ index 63e3c53..d6d9776 100644
  void set_system_fonts_dir(const char* dir) {
      std::lock_guard<std::mutex> hold(bionic::g_lock);
      bionic::g_fonts_dir = bionic::trimmed(bionic::to_wide(dir, dir ? std::strlen(dir) : 0));
+diff --git a/windows/src/bionic/printf.cpp b/windows/src/bionic/printf.cpp
+index 471b0a1..284f1ab 100644
+--- a/windows/src/bionic/printf.cpp
++++ b/windows/src/bionic/printf.cpp
+@@ -305,8 +305,9 @@ WINAPK_GUEST_ABI int g_vsnprintf_chk(char* buf, size_t n, int, size_t dn, const
+ // The pointers are handed over as a Microsoft va_list, an array of 8-byte
+ // slots. Not covered: %Lf (an 80-bit long double here, 64-bit there), %ls and
+ // %l[ (32-bit wchar_t), %m (POSIX allocation).
+-int scan(const char* in, const char* fmt, SysVVaList* va) {
+-    if (!in || !fmt) return -1;
++// fscanf: the same, read from a guest FILE* (vfscanf on the CRT stream).
++int scan(const char* in, const char* fmt, SysVVaList* va, void* file = nullptr) {
++    if ((!in && !file) || !fmt) return -1;
+     std::string out;
+     std::vector<void*> args;
+     for (const char* p = fmt; *p;) {
+@@ -342,6 +343,7 @@ int scan(const char* in, const char* fmt, SysVVaList* va) {
+         if (!suppressed) args.push_back(reinterpret_cast<void*>(sysv_va_next_gp(va)));
+     }
+     args.push_back(nullptr);
++    if (file) return std::vfscanf(static_cast<FILE*>(file), out.c_str(), reinterpret_cast<va_list>(args.data()));
+     return std::vsscanf(in, out.c_str(), reinterpret_cast<va_list>(args.data()));
+ }
+ 
+@@ -356,6 +358,11 @@ WINAPK_GUEST_ABI int g_android_log_vprint(int prio, const char* tag, const char*
+ // ---- the variadic forms: make_sysv_variadic_entry hands over the va_list -----
+ WINAPK_GUEST_ABI int h_printf(const char* fmt, SysVVaList* va) { return g_vprintf(fmt, va); }
+ WINAPK_GUEST_ABI int h_sscanf(const char* in, const char* fmt, SysVVaList* va) { return scan(in, fmt, va); }
++WINAPK_GUEST_ABI int g_vfscanf(void* f, const char* fmt, SysVVaList* va) {
++    void* file = host_stream(f);
++    return file ? scan(nullptr, fmt, va, file) : -1;
++}
++WINAPK_GUEST_ABI int h_fscanf(void* f, const char* fmt, SysVVaList* va) { return g_vfscanf(f, fmt, va); }
+ WINAPK_GUEST_ABI int h_fprintf(void* f, const char* fmt, SysVVaList* va) { return g_vfprintf(f, fmt, va); }
+ WINAPK_GUEST_ABI int h_dprintf(int fd, const char* fmt, SysVVaList* va) { return g_vdprintf(fd, fmt, va); }
+ WINAPK_GUEST_ABI int h_sprintf(char* b, const char* fmt, SysVVaList* va) { return g_vsprintf(b, fmt, va); }
+@@ -402,6 +409,8 @@ ShimTable printf_symbols() {
+             WINAPK_SHIM("__android_log_vprint", g_android_log_vprint),
+             WINAPK_SHIM("vsscanf", g_vsscanf),
+             {"sscanf", variadic(2, &h_sscanf)},
++            WINAPK_SHIM("vfscanf", g_vfscanf),
++            {"fscanf", variadic(2, &h_fscanf)},
+             {"printf", variadic(1, &h_printf)},
+             {"fprintf", variadic(2, &h_fprintf)},
+             {"dprintf", variadic(2, &h_dprintf)},
 diff --git a/windows/src/bionic/pthread.cpp b/windows/src/bionic/pthread.cpp
 index a4fdaf6..e89345d 100644
 --- a/windows/src/bionic/pthread.cpp
@@ -23603,7 +23899,7 @@ index 480cf1f..0a13c53 100644
  
  }  // namespace winapk
 diff --git a/windows/src/bionic/stdio.cpp b/windows/src/bionic/stdio.cpp
-index 7241c7d..9cc3899 100644
+index 7241c7d..dcd5aa5 100644
 --- a/windows/src/bionic/stdio.cpp
 +++ b/windows/src/bionic/stdio.cpp
 @@ -11,6 +11,9 @@
@@ -23841,6 +24137,14 @@ index 7241c7d..9cc3899 100644
  WINAPK_GUEST_ABI void g_clearerr(void* f) { std::clearerr(host_file(f)); }
  WINAPK_GUEST_ABI int g_fileno(void* f) { return _fileno(host_file(f)); }
  WINAPK_GUEST_ABI int g_setvbuf(void* f, char* buf, int mode, size_t n) {
+@@ -1256,6 +1431,7 @@ const ShimSymbol kSymbols[] = {
+ }  // namespace
+ 
+ size_t file_write(void* f, const char* data, size_t n) { return std::fwrite(data, 1, n, host_file(f)); }
++void* host_stream(void* f) { return f ? host_file(f) : nullptr; }
+ int64_t fd_write(int fd, const void* data, size_t n) { return g_write(fd, data, n); }
+ void* guest_stdout() { return stdout; }
+ void* guest_stderr() { return stderr; }
 diff --git a/windows/src/guest_jni.cpp b/windows/src/guest_jni.cpp
 index 6b8bf56..dcbaacf 100644
 --- a/windows/src/guest_jni.cpp
