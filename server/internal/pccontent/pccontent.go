@@ -4,9 +4,12 @@
 //
 //	{"banners": ["limited_59", "limited_612", ...], "events": [509, 302, ...]}
 //
-// Nothing is open until the player chooses: a missing file, a missing list or
-// an empty one closes every summon and event, except the game's permanent
-// summons (AlwaysOpen), which no choice closes. A summon is chosen by its
+// Every summon and event can be closed, but one summon at least stays open:
+// a missing file, or an empty list of summons, opens DefaultBanner alone (the
+// first chapter summons, the game's basic permanent one). Events are closed
+// until chosen. Files from before version 2 kept the game's permanent summons
+// (AlwaysOpen) open whatever the choice; they still do, until the launcher
+// writes the choice again (Write makes version 2). A summon is chosen by its
 // banner (its BannerAssetName, "gacha_<id>" when it has none), so its reruns,
 // which share the banner, open with it. Events are event quest chapters; they
 // are applied to the game data by tools\patch_content.py, which the launcher
@@ -38,8 +41,29 @@ const FileName = "active-content.json"
 
 // Selection is the player's choice; nil and empty lists both mean none.
 type Selection struct {
+	Version int      `json:"version,omitempty"` // 2: the permanent summons are chosen like the others
 	Banners []string `json:"banners"`
 	Events  []int32  `json:"events"`
+}
+
+// SelectionVersion is the version Write gives the file.
+const SelectionVersion = 2
+
+// DefaultBanner is open when no summon is chosen: the first chapter summons.
+const DefaultBanner = "chapter_1"
+
+// Open is what the selection opens: its summons, DefaultBanner when it
+// names none, and with legacy (a file before version 2) the permanent
+// summons open as well, as they were then.
+func (s Selection) Open() (banners map[string]bool, legacy bool) {
+	banners = map[string]bool{}
+	for _, k := range s.Banners {
+		banners[k] = true
+	}
+	if len(banners) == 0 {
+		banners[DefaultBanner] = true
+	}
+	return banners, s.Version < SelectionVersion
 }
 
 // AlwaysOpen reports the game's permanent summons, open whatever the choice
@@ -60,11 +84,13 @@ func Key(bannerAssetName string, gachaId int32) string {
 	return "gacha_" + strconv.Itoa(int(gachaId))
 }
 
-// Read reads the selection in saveDir; a missing file is the default (none).
+// Read reads the selection in saveDir; a missing file is the default
+// (DefaultBanner, no events; version 2: nothing else open).
 func Read(saveDir string) (Selection, error) {
 	var s Selection
 	b, err := os.ReadFile(filepath.Join(saveDir, FileName))
 	if errors.Is(err, os.ErrNotExist) {
+		s.Version = SelectionVersion
 		return s, nil
 	}
 	if err != nil {
@@ -78,6 +104,7 @@ func Read(saveDir string) (Selection, error) {
 
 // Write replaces the selection in saveDir.
 func Write(saveDir string, s Selection) error {
+	s.Version = SelectionVersion
 	if s.Banners == nil {
 		s.Banners = []string{}
 	}
@@ -103,6 +130,7 @@ var current struct {
 	size    int64
 	checked time.Time
 	banners map[string]bool
+	legacy  bool // a file before version 2: the permanent summons open too
 	test    bool // SetBanners: no file
 }
 
@@ -120,7 +148,7 @@ func Use(saveDir string) {
 	case err != nil:
 		log.Printf("[Content] %v: every summon and event stays closed", err)
 	default:
-		log.Printf("[Content] Settings › Events: %d summons and %d events chosen (none chosen: all closed)", len(s.Banners), len(s.Events))
+		log.Printf("[Content] Settings › Events: %d summons and %d events chosen (no summon chosen: %s alone)", len(s.Banners), len(s.Events), DefaultBanner)
 	}
 }
 
@@ -136,27 +164,28 @@ func reload() {
 	current.checked = now
 	info, err := os.Stat(current.path)
 	if err != nil {
-		current.modTime, current.size, current.banners = time.Time{}, -1, map[string]bool{}
+		current.modTime, current.size = time.Time{}, -1
+		current.banners, current.legacy = Selection{Version: SelectionVersion}.Open()
 		return
 	}
 	if current.banners != nil && info.ModTime().Equal(current.modTime) && info.Size() == current.size {
 		return
 	}
-	current.modTime, current.size, current.banners = info.ModTime(), info.Size(), map[string]bool{}
+	current.modTime, current.size = info.ModTime(), info.Size()
 	s, err := Read(filepath.Dir(current.path))
 	if err != nil {
-		log.Printf("[Content] %v: every summon stays closed", err)
-		return
+		log.Printf("[Content] %v: %s alone stays open", err, DefaultBanner)
+		s = Selection{Version: SelectionVersion}
 	}
-	for _, k := range s.Banners {
-		current.banners[k] = true
-	}
+	current.banners, current.legacy = s.Open()
 	log.Printf("[Content] summons chosen in Settings › Events: %d", len(current.banners))
 }
 
 // BannerOpen reports whether the player's choice leaves the summon with this
-// key (Key) open. It is always true while no choice is in force.
-func BannerOpen(key string) bool {
+// key (Key) open; permanent: one of the game's permanent summons
+// (AlwaysOpen), open as well under a file from before version 2. It is
+// always true while no choice is in force.
+func BannerOpen(key string, permanent bool) bool {
 	current.Lock()
 	defer current.Unlock()
 	if current.test {
@@ -166,7 +195,7 @@ func BannerOpen(key string) bool {
 		return true
 	}
 	reload()
-	return current.banners[key]
+	return current.banners[key] || permanent && current.legacy
 }
 
 // SetBanners sets the chosen summons directly, without a file (nil: no

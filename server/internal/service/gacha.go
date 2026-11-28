@@ -442,11 +442,11 @@ func pcChosen(entry store.GachaCatalogEntry) bool {
 	if entry.GachaLabelType == model.GachaLabelPortalCage || entry.GachaLabelType == model.GachaLabelRecycle {
 		return true
 	}
-	// The game's permanent summons are never closed (pccontent.AlwaysOpen).
-	if pccontent.AlwaysOpen(entry.GachaLabelType, entry.BannerAssetName) {
-		return true
-	}
-	return pccontent.BannerOpen(pccontent.Key(entry.BannerAssetName, entry.GachaId))
+	// The game's permanent summons are chosen like the others (one summon at
+	// least stays open: pccontent.DefaultBanner); a choice file from before
+	// version 2 keeps them open, as it did then.
+	return pccontent.BannerOpen(pccontent.Key(entry.BannerAssetName, entry.GachaId),
+		pccontent.AlwaysOpen(entry.GachaLabelType, entry.BannerAssetName))
 }
 
 // gachaInDates: the summon is open by its dates (the game's default).

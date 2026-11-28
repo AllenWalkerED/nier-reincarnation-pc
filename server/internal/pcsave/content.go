@@ -46,9 +46,9 @@ type contentBanner struct {
 	Img   string `json:"img,omitempty"` // picture key (images.go), when the game files have it
 	Start int64  `json:"start,omitempty"`
 	// Featured: the characters (and weapons) its promotion shows.
-	Featured []string `json:"featured,omitempty"`
-	On       bool     `json:"on"`
-	Always   bool     `json:"always,omitempty"` // a permanent summon: open whatever the choice (pccontent.AlwaysOpen)
+	Featured  []string `json:"featured,omitempty"`
+	On        bool     `json:"on"`
+	Permanent bool     `json:"permanent,omitempty"` // one of the game's permanent summons (pccontent.AlwaysOpen); closable too
 }
 
 type contentEvent struct {
@@ -119,10 +119,9 @@ func contentList(saveDir, dataRoot, masterPath string) (map[string]any, error) {
 		weaponName[w.ID] = w.Name
 	}
 
-	chosenBanner := map[string]bool{}
-	for _, k := range sel.Banners {
-		chosenBanner[k] = true
-	}
+	// What the server opens: the chosen summons (the first chapter summons when
+	// none is), and under a file from before version 2 the permanent ones too.
+	chosenBanner, legacy := sel.Open()
 	var banners []contentBanner
 	seen := map[string]bool{}
 	for _, e := range holder.Get().GachaEntries {
@@ -155,7 +154,8 @@ func contentList(saveDir, dataRoot, masterPath string) (map[string]any, error) {
 		b := contentBanner{Key: key, ID: e.GachaId, Name: name, Kind: bannerKind(e.GachaLabelType, e.BannerAssetName),
 			Start: e.StartDatetime, On: chosenBanner[key]}
 		if pccontent.AlwaysOpen(e.GachaLabelType, e.BannerAssetName) {
-			b.On, b.Always = true, true
+			b.Permanent = true
+			b.On = b.On || legacy
 		}
 		switch e.UnlockConditionType {
 		case model.GachaUnlockMainQuestClear:
