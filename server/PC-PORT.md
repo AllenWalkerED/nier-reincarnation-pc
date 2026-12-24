@@ -3,7 +3,7 @@
 This folder is **[Lunar Tear](https://github.com/Walter-Sparrow/lunar-tear)**, the fan-made server
 that brings NieR Re[in]carnation back after its shutdown, with the modifications
 [Bunker](https://github.com/veritr1x/bunker) makes to it for its Android and iOS app, and three
-additions of this port for Windows. The server is Lunar Tear's work; Bunker's part is changes on top.
+additions of this port for Windows. The server is Lunar Tear's work; Bunker's part is the changes on top.
 
 ## Where it comes from
 
