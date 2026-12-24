@@ -15,7 +15,7 @@ Bug squashing round, mostly stuff you reported in the issues. Thanks for the log
   Synapse) was sitting on port 8080, so the server couldn't start. The launcher now tells you exactly
   which app is hogging the port, so you can close it.
 * **Long install folder broke the code translation** (#8). The temp files went past Windows' path
-  limit and the game was stuck on the slow mode. They live in a short folder now.
+  limit and the game was stuck in slow mode. They live in a short folder now.
 * **Moving the game folder broke the game** (#8). It went looking for its files in the old spot. It
   finds them wherever the folder is now.
 * Setup handles links a bit more gracefully, so one failed link doesn't stop the whole thing.
